@@ -10,19 +10,18 @@
 //
 // What it does (one live RO exchange, then nothing more touches LG):
 //   1. pick one NCG file out of the given encrypted IPK (host side)
-//   2. push the driver (tv/ro-exchange.js), the N-API addon
-//      (ncg/dist/ncg_native.node) and the NCG file to the TV working tree
+//   2. push the driver (tv/ro-exchange.js), the NCG CLI binary
+//      (ncg/dist/ncg-cli) and the NCG file to the TV working tree
 //      (<temp root>/ncgrow)
 //   3. the driver: SDX headers (luna) -> applicense (sid + RO URL) ->
-//      addon init / makeRequest / save -> CEK; --verify-file proves the CEK
-//      against the pushed NCG file through the library itself
+//      single-process ncg-cli exchange -> CEK
 //   4. capture the CEK from the driver's JSON line (host side; fallback:
 //      the TV library log /var/log/ncgdrm-*.log)
 //   5. cache the CEK locally (lg-ipk cache add)
 //   6. clean up the working tree on the TV (it is also wiped on reboot)
 //
-// Prerequisites: ares-setup-device + ssh/scp (and expect if a passphrase
-// or password is set), and a prebuilt addon:
+// Prerequisites: ares-setup-device + expect (same as lib/tv.sh), and a
+// prebuilt addon:
 //   ncg/build.sh
 //
 // Usage:
@@ -63,7 +62,7 @@ const { tvTempRoot } = require('../lib/store');
 // TV (and the docs) expect.
 const DRIVER = 'tv/ro-exchange.js';
 const ANON_BUS = 'tv/anon-bus.js';
-const ADDON = 'ncg/dist/ncg_native.node';
+const CLI = 'ncg/dist/ncg-cli';
 
 const USAGE = `Usage: lg-ipk fetch-cek --app-id <id> --ipk <file> [options]
 
@@ -126,8 +125,8 @@ function run(argv) {
     process.stderr.write(`error: IPK not found: ${ipk}\n`);
     process.exit(1);
   }
-  if (!fs.existsSync(path.join(ROOT, ADDON))) {
-    process.stderr.write(`error: ${ADDON} not found; run ncg/build.sh first\n`);
+  if (!fs.existsSync(path.join(ROOT, CLI))) {
+    process.stderr.write(`error: ${CLI} not found; run ncg/build.sh first\n`);
     process.exit(1);
   }
 
@@ -202,18 +201,32 @@ function run(argv) {
     }
     process.stdout.write(`version=${version}\n`);
 
+    // 2b. probe the TV's libncg_agent.so (webOS 4 ships only .so.1; the
+    //     plain .so name does not exist) so the driver gets an explicit
+    //     --so-path instead of a guessed default.
+    const soProbe = tv('run',
+      '[ -e /usr/lib/libncg_agent.so.1 ] && echo so1; ' +
+      '[ -e /usr/lib/libncg_agent.so ] && echo so');
+    if (soProbe.stderr) process.stderr.write(soProbe.stderr);
+    const soOut = soProbe.stdout || '';
+    const soPath = soOut.indexOf('so1') >= 0
+      ? '/usr/lib/libncg_agent.so.1' : '/usr/lib/libncg_agent.so';
+
     // 3. push ---------------------------------------------------------------
     process.stdout.write(`\n== push driver + addon + NCG file to ${WORK} on the TV\n`);
     tvOrDie('run', `rm -rf ${WORK} && mkdir -p ${WORK}/files ${WORK}/secret`);
     tvOrDie('push', DRIVER, `${WORK}/ro-exchange.js`);
     tvOrDie('push', ANON_BUS, `${WORK}/anon-bus.js`);
-    tvOrDie('push', ADDON, `${WORK}/ncg_native.node`);
+    tvOrDie('push', CLI, `${WORK}/ncg-cli`);
+    tvOrDie('run', `chmod +x ${WORK}/ncg-cli`);
     tvOrDie('push', ngcLocal, `${WORK}/files/${ngcBase}`);
 
     // 4. THE exchange ------------------------------------------------------
     process.stdout.write('\n== running the RO exchange on the TV (one live request to LG)\n');
-    let tvArgs = `--addon ${WORK}/ncg_native.node --app-id '${app}' ` +
-      `--version '${version}' --verify-file ${WORK}/files/${ngcBase}`;
+    let tvArgs = `--app-id '${app}' ` +
+      `--version '${version}' --verify-file ${WORK}/files/${ngcBase} ` +
+      `--so-path '${soPath}' --secret-dir '${WORK}/secret' ` +
+      `--cli '${WORK}/ncg-cli'`;
     if (sid) tvArgs += ` --sid '${sid}'`;
     if (roUrl) tvArgs += ` --ro-url '${roUrl}'`;
     if (deviceId) tvArgs += ` --device-id '${deviceId}'`;

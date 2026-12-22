@@ -71,6 +71,29 @@ function callLuna(handle, uri, payload, timeoutMs, callback) {
   });
 }
 
+// The CA list built into old TV Node.js releases (webOS 4: 0.12) predates the
+// roots LG's servers use now. Verify against the TV's own CA store instead.
+function systemCAs() {
+  if (Number(process.versions.node.split('.')[0]) >= 8) return undefined;
+  var directory = '/etc/ssl/certs';
+  var pattern = /-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g;
+  var seen = {};
+  var names;
+  try { names = fs.readdirSync(directory); } catch (error) { return undefined; }
+  names.forEach(function (name) {
+    try {
+      (fs.readFileSync(path.join(directory, name), 'utf8').match(pattern) || [])
+        .forEach(function (certificate) { seen[certificate] = true; });
+    } catch (error) {
+      // Skip directories and dangling links.
+    }
+  });
+  var certificates = Object.keys(seen);
+  return certificates.length ? certificates : undefined;
+}
+
+var trustedCAs = systemCAs();
+
 function requestJson(hostname, requestPath, headers, callback, postBody) {
   var requestHeaders = headers;
   if (postBody !== undefined) {
@@ -86,14 +109,15 @@ function requestJson(hostname, requestPath, headers, callback, postBody) {
     port: 443,
     method: postBody === undefined ? 'GET' : 'POST',
     path: requestPath,
-    headers: requestHeaders
+    headers: requestHeaders,
+    ca: trustedCAs
   }, function (response) {
     var chunks = [];
     response.on('data', function (chunk) { chunks.push(chunk); });
     response.on('end', function () {
       var body = Buffer.concat(chunks).toString('utf8');
       if (response.statusCode < 200 || response.statusCode >= 300) {
-        callback(new Error('SDP HTTP ' + response.statusCode + ' (' + body.length + ' bytes)'));
+        callback(new Error('SDP HTTP ' + response.statusCode + ': ' + body));
         return;
       }
       var parsed;
@@ -115,12 +139,26 @@ function requestJson(hostname, requestPath, headers, callback, postBody) {
 
 function sdxHeaders(response) {
   var headers = {};
-  Object.keys(response).forEach(function (key) {
+  var src = (response.header && typeof response.header === "object") ? response.header : response;
+  Object.keys(src).forEach(function (key) {
     if (key !== 'returnValue' && key !== 'header' && key !== 'HOST') {
-      headers[key] = String(response[key]);
+      headers[key] = String(src[key]);
     }
   });
   return headers;
+}
+
+// webOS 4 and earlier (e.g. the 2019 C9) use an older SDP API family:
+// /rest/appstore/v10.0/... on <country>.lgtvsdp.com.
+function isLegacyPlatform(sdx) {
+  var headers = sdxHeaders(sdx);
+  var major = parseInt(headers['X-Device-SDK-VERSION'] ||
+    headers['X-Device-Netcast-Platform-Version'], 10);
+  return major > 0 && major < 5;
+}
+
+function legacyVersion(version) {
+  return 'v' + version.split('.').slice(0, 2).join('.');
 }
 
 function storeRegion(sdx, country) {
@@ -132,7 +170,10 @@ function storeRegion(sdx, country) {
     headers['X-Device-Language'] = 'zh-CN';
     headers['X-Device-Locale'] = 'zh-CN';
   }
-  return { hostname: country + '.nextlgsdp.com', headers: headers };
+  return {
+    hostname: country + (legacy ? '.lgtvsdp.com' : '.nextlgsdp.com'),
+    headers: headers
+  };
 }
 
 function validateDownloadUrl(value) {
@@ -140,7 +181,8 @@ function validateDownloadUrl(value) {
   if (parsed.protocol !== 'https:' ||
       !parsed.hostname ||
       (!/\.wiselg\.com$/i.test(parsed.hostname) &&
-       parsed.hostname.toLowerCase() !== 'cn-gfts.tv.wiselg.cn')) {
+       parsed.hostname.toLowerCase() !== 'cn-gfts.tv.wiselg.cn' &&
+       !(legacy && /^n?gfts\.lge\.com$/i.test(parsed.hostname)))) {
     throw new Error('SDP returned an unexpected download host');
   }
 }
@@ -187,6 +229,23 @@ function selectCatalogCandidate(targetName, apps) {
 
 function catalogList(hostname, basePath, headers, categoryId,
     rankType, startIdx, callback) {
+  if (legacy) {
+    requestJson(hostname, basePath + '/appstoreapps/applist?category_id=' +
+      encodeURIComponent(categoryId) + '&item_cnt=92&start_idx=' +
+      encodeURIComponent(String(startIdx)) + '&rank_type=' +
+      encodeURIComponent(String(rankType)) + '&index=1', headers,
+      function (error, response) {
+        if (error) {
+          callback(error);
+          return;
+        }
+        // One list per response here; newer APIs return an array of them.
+        callback(null, {
+          rankTypeList: response && response.rankType ? [response.rankType] : []
+        });
+      });
+    return;
+  }
   var requestPath = basePath + '/app/list?categoryId=' +
     encodeURIComponent(categoryId) + '&itemCnt=92&startIdx=' +
     encodeURIComponent(String(startIdx)) + '&rankType=' +
@@ -374,6 +433,7 @@ function downloadFile(target, targetPath, expectedSize, timeoutSeconds,
     callback(new Error('download redirect changed to a non-HTTPS URL'));
     return;
   }
+  parsed.ca = trustedCAs;
   var request = https.get(parsed, function (response) {
     if (response.statusCode >= 300 && response.statusCode < 400 &&
         response.headers.location) {
@@ -450,6 +510,7 @@ if (!isFinite(timeoutSeconds) || timeoutSeconds < 15 || timeoutSeconds > 3600) {
   die('invalid timeout');
 }
 
+var legacy = false;
 var handle;
 try { handle = openPrivateHandle(); } catch (error) { die(error.message); }
 
@@ -463,10 +524,29 @@ callLuna(
     if (!sdx.HOST || !/^[A-Za-z0-9.-]+$/.test(sdx.HOST)) {
       die('SDX returned an invalid host');
     }
+    legacy = isLegacyPlatform(sdx);
     var region = storeRegion(sdx, country);
     var hostname = region.hostname;
     var headers = region.headers;
-    var basePath = '/apps/' + apiVersion;
+    var basePath = legacy ? '/rest/appstore/' + legacyVersion(apiVersion)
+      : '/apps/' + apiVersion;
+
+    var printSearchResults = function (error, apps) {
+      if (error) die('app search failed', error.message);
+      console.log(JSON.stringify({ ok: true, apps: apps }));
+      process.exit(0);
+    };
+
+    if (search !== undefined && legacy) {
+      searchApps(
+        hostname,
+        '/rest/sdp/' + legacyVersion(apiVersion),
+        headers,
+        search,
+        printSearchResults
+      );
+      return;
+    }
 
     if (search !== undefined) {
       callLuna(
@@ -483,11 +563,7 @@ callLuna(
             '/search/' + apiVersion,
             headers,
             search,
-            function (error, apps) {
-              if (error) die('app search failed', error.message);
-              console.log(JSON.stringify({ ok: true, apps: apps }));
-              process.exit(0);
-            }
+            printSearchResults
           );
         }
       );
@@ -515,10 +591,13 @@ callLuna(
             var binId = appInfo.binId;
             var requestBinId = binId === undefined || binId === null ? 0 : binId;
             var requestVersion = installedVersion || '0';
-            var installPath = basePath + '/app/install?id=' +
-              encodeURIComponent(appId) + '&bin_id=' +
-              encodeURIComponent(String(requestBinId)) + '&version=' +
-              encodeURIComponent(requestVersion);
+            var installPath = legacy
+              ? basePath + '/app/install?app_id=' + encodeURIComponent(appId) +
+                '&stub=N'
+              : basePath + '/app/install?id=' +
+                encodeURIComponent(appId) + '&bin_id=' +
+                encodeURIComponent(String(requestBinId)) + '&version=' +
+                encodeURIComponent(requestVersion);
             requestJson(hostname, installPath, headers, function (installError, install) {
               if (installError) die('install metadata request failed', installError.message);
               var appFile = install.appFile || {};
